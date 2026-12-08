@@ -22,6 +22,8 @@ type
 
   uint8x16_t*{.importc, byCopy.} = object
   uint32x4_t*{.importc, byCopy.} = object
+  uint64x1_t*{.importc, byCopy.} = object
+  uint64x2_t*{.importc, byCopy.} = object
 
   uint8x16x4_t* {.importc, byCopy.} = object
     val*{.importc.}: array[4, uint8x16_t]
@@ -52,6 +54,39 @@ func vreinterpretq_u32_u8*(a: uint8x16_t): uint32x4_t {.neon.}
 
 func vaddq_u32*(a, b: uint32x4_t): uint32x4_t {.neon.}
   ## Vector addition
+
+func vld1_u64*(data: pointer): uint64x1_t {.neon.}
+  ## Load one 64-bit lane
+
+func vld1q_u64*(data: pointer): uint64x2_t {.neon.}
+  ## Load two 64-bit lanes
+
+func vst1_u64*(dst: pointer, src: uint64x1_t) {.neon.}
+  ## Store one 64-bit lane
+
+func vst1q_u64*(dst: pointer, src: uint64x2_t) {.neon.}
+  ## Store two 64-bit lanes
+
+func vcombine_u64*(low, high: uint64x1_t): uint64x2_t {.neon.}
+  ## [low, high]
+
+func vget_low_u64*(a: uint64x2_t): uint64x1_t {.neon.}
+  ## a₀
+
+func vget_high_u64*(a: uint64x2_t): uint64x1_t {.neon.}
+  ## a₁
+
+func vzip1q_u64*(a, b: uint64x2_t): uint64x2_t {.neon.}
+  ## [a₀, b₀]: the low lanes
+
+func vzip2q_u64*(a, b: uint64x2_t): uint64x2_t {.neon.}
+  ## [a₁, b₁]: the high lanes
+
+func vdupq_n_u64*(a: uint64): uint64x2_t {.neon.}
+  ## [a, a]
+
+func veorq_u64*(a, b: uint64x2_t): uint64x2_t {.neon.}
+  ## a xor b
 
 
 # ############################################################
@@ -171,3 +206,30 @@ func vsha256h2q_u32*(efgh, abcd, wk: uint32x4_t): uint32x4_t {.neon.} =
   ##
   ## https://developer.arm.com/architectures/instruction-sets/intrinsics/vsha256h2q_u32
   ## https://developer.arm.com/documentation/ddi0596/2021-03/Shared-Pseudocode/Shared-Functions?lang=en#impl-shared.SHA256hash.4
+
+# ############################################################
+#
+#                  SHA3 extensions
+#
+# ############################################################
+#
+# FEAT_SHA3, optional from Armv8.2-A: 3-input and rotating logic on 64-bit lanes,
+# for Keccak (SHA-3) and SHA-512.
+# The compiler needs it enabled, for example with -march=armv8.2-a+sha3.
+#
+# See https://developer.arm.com/documentation/ddi0602/latest/SIMD-FP-Instructions
+
+func veor3q_u64*(a, b, c: uint64x2_t): uint64x2_t {.neon.}
+  ## EOR3: a xor b xor c
+
+func vrax1q_u64*(a, b: uint64x2_t): uint64x2_t {.neon.}
+  ## RAX1: a xor rotl(b, 1)
+
+func vxarq_u64*(a, b: uint64x2_t, imm6: cint): uint64x2_t {.neon.}
+  ## XAR: rotr(a xor b, imm6)
+  ##
+  ## `imm6`, in 0 ..< 64, must be a constant of the C code:
+  ## a literal, or a `static int` substituted by a template.
+
+func vbcaxq_u64*(a, b, c: uint64x2_t): uint64x2_t {.neon.}
+  ## BCAX: a xor (b and not c)

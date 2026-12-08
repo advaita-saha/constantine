@@ -45,16 +45,17 @@ privateAccess(LeanSphincsSigningKey)
 # searched in parallel, and keep the least admissible counter:
 # signatures are the same as the serial `sign`'s.
 #
-# Verification, 515 permutations (75 µs), is too small to split.
+# Verification, 515 permutations (39 µs on Apple M4, hashed two at a time), is too small to split.
 
 proc spawnTreeLeaves(tp: Threadpool, nodes: ptr TreeNodes, sk: ptr ExpandedKey, key: OtsKey) =
-  ## The leaves of the tree holding `key`, one-time public keys, in parallel.
+  ## The leaves of the tree holding `key`, one-time public keys, in parallel:
+  ## two a task, hashed together.
   ## Must be called in a `syncScope`, and the tree's levels computed after it.
   let layer = key.layer
   let tree = key.tree
-  tp.parallelFor leaf in 0 ..< (1 shl LayerHeights[layer]):
+  tp.parallelFor pair in 0 ..< (1 shl LayerHeights[layer]) div 2:
     captures: {nodes, sk, layer, tree}
-    nodes[][leaf] = wotsPublicLeaf(sk[], OtsKey(layer: layer, tree: tree, leaf: uint32 leaf))
+    nodes[].treeLeaves(sk[], OtsKey(layer: layer, tree: tree), 2*pair, 2*pair + 2)
 
 const ForsSubtreeHeight = 6
   # FORS trees are built by subtrees of 64 leaves and the 6 levels above them, 191 permutations a task.
@@ -68,8 +69,7 @@ proc spawnForsSubtrees(tp: Threadpool, trees: ptr UncheckedArray[TreeNodes], sk:
     captures: {trees, sk, idx}
     let c = i div SubtreesPerTree
     let firstLeaf = (i mod SubtreesPerTree) shl ForsSubtreeHeight
-    for leaf in firstLeaf ..< firstLeaf + (1 shl ForsSubtreeHeight):
-      trees[c][leaf] = forsLeaf(sk[], idx, c, leaf)
+    trees[c].forsLeaves(sk[], idx, c, firstLeaf, firstLeaf + (1 shl ForsSubtreeHeight))
     trees[c].forsLevels(sk.pkSeed, idx, c, lastLevel = ForsSubtreeHeight,
                         firstLeaf = firstLeaf, numLeaves = 1 shl ForsSubtreeHeight)
 

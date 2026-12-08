@@ -128,7 +128,7 @@ func N(A: var array[5*5, uint64], i: static int, x, y: int): var uint64 {.inline
 # Keccak round constants
 #   are iteratively computed via a linear feedback shift register
 #   rc[t] = (xᵗ mod x⁸ + x⁶ + x⁵ + x⁴ + 1) mod x in GF(2)[x]
-const KRC: array[24, uint64] = [
+const KRC*: array[24, uint64] = [
     0x0000000000000001'u64,
     0x0000000000008082'u64,
     0x800000000000808a'u64,
@@ -155,7 +155,7 @@ const KRC: array[24, uint64] = [
     0x8000000080008008'u64,
 ]
 
-func genRho(): array[5*5, int] =
+func genRho*(): array[5*5, int] =
   result[lin_idx(0, 0)] = 0
   var (x, y) = (1, 0)
 

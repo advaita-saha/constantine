@@ -66,6 +66,20 @@ proc benchKeccakF1600_constantine(iters: int) =
     checksum = checksum xor lane
   echo &"  (checksum {checksum:016x}, keeps the permutations observable)"
 
+proc benchKeccakF1600_x2_constantine(iters: int) =
+  ## Throughput of two states per call, each call consuming the previous one's outputs
+  var a, b: array[25, uint64]
+  for lane in a.mitems:
+    lane = rng.next()
+  for lane in b.mitems:
+    lane = rng.next()
+  bench("Keccak-f[1600] x2, 2 permutations - Constantine", 2*sizeof(a), iters):
+    keccak_f1600_x2(a, b)
+  var checksum = 0'u64
+  for i in 0 ..< 25:
+    checksum = checksum xor a[i] xor b[i]
+  echo &"  (checksum {checksum:016x}, keeps the permutations observable)"
+
 when false:
   proc benchSHA3_256_openssl[T](msg: openarray[T], msgComment: string, iters: int) =
     var digest: array[32, byte]
@@ -84,6 +98,7 @@ when isMainModule:
     const worst_cycles_per_bytes = 25'i64
 
     benchKeccakF1600_constantine(iters = 10_000_000)
+    benchKeccakF1600_x2_constantine(iters = 10_000_000)
     echo "----"
 
     for s in sizes:

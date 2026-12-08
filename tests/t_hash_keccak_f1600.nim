@@ -19,6 +19,8 @@ import
 
 when UseASM_X86_32:
   import constantine/hashes/keccak/keccak_x86_bmi1
+when UseASM_ARM64 and defined(macosx):
+  import constantine/hashes/keccak/keccak_arm64_sha3
 
 var rng: RngState
 let seed = uint32(getTime().toUnix() and (1'i64 shl 32 - 1)) # unixTime mod 2^32
@@ -26,6 +28,8 @@ rng.seed(seed)
 echo "t_hash_keccak_f1600 xoshiro512** seed: ", seed
 when UseASM_X86_32:
   echo "BMI1 backend tested: ", hasBmi1()
+when UseASM_ARM64 and defined(macosx):
+  echo "ARM64 SHA3 two-state backend tested"
 
 # Reference values
 # ------------------------------------------------------------
@@ -534,6 +538,24 @@ template checkEveryBackend(input, expected: array[25, uint64]) =
       check:
         s == expected
 
+template checkEveryBackend_x2(inputA, inputB, expectedA, expectedB: array[25, uint64]) =
+  ## The two-state entry point and each backend it dispatches to
+  block:
+    var a = inputA
+    var b = inputB
+    keccak_f1600_x2(a, b)
+    check:
+      a == expectedA
+      b == expectedB
+  when UseASM_ARM64 and defined(macosx):
+    block:
+      var a = inputA
+      var b = inputB
+      permute_x2_arm64_sha3(a, b)
+      check:
+        a == expectedA
+        b == expectedB
+
 # Tests
 # ------------------------------------------------------------
 
@@ -590,3 +612,57 @@ suite "Keccak-f[1600] permutation on 25 lanes" & " [" & $WordBitWidth & "-bit wo
     check:
       lanes[] == Vectors[^1].output
       buffer[0] == 0
+
+suite "Keccak-f[1600] permutation of two states" & " [" & $WordBitWidth & "-bit words]":
+  test "Matches leanVM's keccak256::keccak_f on every pair of vectors, every backend":
+    for (inputA, outputA) in Vectors:
+      for (inputB, outputB) in Vectors:
+        checkEveryBackend_x2(inputA, inputB, outputA, outputB)
+
+  test "Matches the FIPS 202 transcription on random states, every backend":
+    for _ in 0 ..< 1000:
+      var inputA, inputB: array[25, uint64]
+      for lane in inputA.mitems:
+        lane = rng.next()
+      for lane in inputB.mitems:
+        lane = rng.next()
+      var expectedA = inputA
+      var expectedB = inputB
+      expectedA.keccak_f1600_reference()
+      expectedB.keccak_f1600_reference()
+      checkEveryBackend_x2(inputA, inputB, expectedA, expectedB)
+
+  test "100000 chained permutations match leanVM's, and keccak_f1600's":
+    var a = ChainStart
+    var b = Vectors[^1].input
+    var expectedB = b
+    for _ in 0 ..< ChainLength:
+      keccak_f1600_x2(a, b)
+      keccak_f1600(expectedB)
+    check:
+      a == ChainEnd
+      b == expectedB
+
+  test "Both states may be the same":
+    var s = Vectors[^1].input
+    keccak_f1600_x2(s, s)
+    check:
+      s == Vectors[^1].output
+    when UseASM_ARM64 and defined(macosx):
+      s = Vectors[^1].input
+      permute_x2_arm64_sha3(s, s)
+      check:
+        s == Vectors[^1].output
+
+  test "Lanes need no particular alignment":
+    var buffer {.align: 64.}: array[52, uint64]
+    let a = cast[ptr array[25, uint64]](buffer[1].addr)  # 8-byte aligned, not 16
+    let b = cast[ptr array[25, uint64]](buffer[26].addr)
+    a[] = Vectors[^1].input
+    b[] = Vectors[^2].input
+    keccak_f1600_x2(a[], b[])
+    check:
+      a[] == Vectors[^1].output
+      b[] == Vectors[^2].output
+      buffer[0] == 0
+      buffer[51] == 0

@@ -13,6 +13,9 @@ import
 when UseASM_X86_32:
   import ./keccak/keccak_x86_bmi1
 
+when UseASM_ARM64 and defined(macosx):
+  import ./keccak/keccak_arm64_sha3
+
 # Keccak, the hash function underlying SHA3
 # --------------------------------------------------------------------------------
 #
@@ -312,3 +315,23 @@ func keccak_f1600*(state: var array[25, uint64]) =
       state.permute_generic(NumRounds = 24)
   else:
     state.permute_generic(NumRounds = 24)
+
+func keccak_f1600_x2*(a, b: var array[25, uint64]) =
+  ## The Keccak-f[1600] permutation of two states, in place:
+  ## the same as `keccak_f1600(a)` and `keccak_f1600(b)`,
+  ## with the layout of `keccak_f1600`.
+  ##
+  ## On ARM64 with the SHA3 extension, both states are permuted at once,
+  ## in NEON registers: on Apple M4, each permutation takes about half the time.
+  ## Elsewhere, this is `keccak_f1600` on each state.
+  ##
+  ## `a` and `b` may be the same state, which is then permuted once:
+  ## an odd number of states can pass the last one twice.
+  ## They need no particular alignment.
+  when UseASM_ARM64 and defined(macosx):
+    # All Apple silicon Macs support the SHA3 extension
+    permute_x2_arm64_sha3(a, b)
+  else:
+    keccak_f1600(a)
+    if b.addr != a.addr:
+      keccak_f1600(b)

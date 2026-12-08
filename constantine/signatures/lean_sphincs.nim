@@ -231,11 +231,15 @@ func xorLanes(s: var array[25, uint64], lane: int, data: openArray[byte]) {.inli
         w = w or (uint64(data[8*i + j]) shl (8*j))
     s[lane + i] = s[lane + i] xor w
 
+func pad(s: var array[25, uint64], len: int) {.inline.} =
+  ## Keccak-256's padding after `len` bytes of the last block
+  s[len div 8] = s[len div 8] xor (0x01'u64 shl (8*(len mod 8)))
+  s[Rate div 8 - 1] = s[Rate div 8 - 1] xor (0x80'u64 shl 56)
+
 func padAndPermute(s: var array[25, uint64], len: static int) {.inline.} =
   ## Keccak-256's padding after `len` bytes, within a single block, then the permutation
   static: doAssert len < Rate
-  s[len div 8] = s[len div 8] xor (0x01'u64 shl (8*(len mod 8)))
-  s[Rate div 8 - 1] = s[Rate div 8 - 1] xor (0x80'u64 shl 56)
+  s.pad(len)
   keccak_f1600(s)
 
 func squeezeTruncated(s: array[25, uint64]): Digest {.inline.} =
@@ -280,6 +284,75 @@ func th(pkSeed: Digest, adrs: Adrs, left, right: Digest): Digest =
   s.xorLanes(8, right)
   s.padAndPermute(N + AdrsLen + 2*N)
   s.squeezeTruncated()
+
+# Two hashes at once
+# ------------------------------------------------------------
+#
+# `keccak_f1600_x2` permutes two states together: with ARM64's SHA3 instructions,
+# in about half the time of each. Key generation and signing hash two of everything at once:
+# two one-time keys, two FORS leaves, two nodes of a level, two counters of a search.
+# Elsewhere it permutes them one after the other, at the cost of two hashes.
+
+func prefix(pkSeed: Digest, adrs: Adrs): array[25, uint64] {.inline.} =
+  ## The lanes of PK.seed | ADRS
+  result.xorLanes(0, pkSeed)
+  result.xorLanes(2, adrs.raw)
+
+func permute_x2(sA, sB: var array[25, uint64], len: static int, dA, dB: var Digest) {.inline.} =
+  ## Pads two single-block states after `len` bytes, permutes them together,
+  ## and squeezes Trunc_n of each.
+  ## The digests are written last: they may be read into the states.
+  static: doAssert len < Rate
+  sA.pad(len)
+  sB.pad(len)
+  keccak_f1600_x2(sA, sB)
+  dA = sA.squeezeTruncated()
+  dB = sB.squeezeTruncated()
+
+func f_x2(pkSeed: Digest, adrsA, adrsB: Adrs, mA, mB: Digest, dA, dB: var Digest) {.inline.} =
+  ## `th` of two one-digest messages, F's: a chain step or a FORS leaf.
+  ## `dA` and `dB` may be `mA` and `mB`.
+  var sA = prefix(pkSeed, adrsA)
+  var sB = prefix(pkSeed, adrsB)
+  sA.xorLanes(6, mA)
+  sB.xorLanes(6, mB)
+  permute_x2(sA, sB, N + AdrsLen + N, dA, dB)
+
+func prf_x2(pkSeed: Digest, adrsA, adrsB: Adrs, skSeed: array[LeanSphincsSecretKeySize, byte], dA, dB: var Digest) {.inline.} =
+  ## PRF(PK.seed, SK.seed, ADRS) at two addresses
+  var sA = prefix(pkSeed, adrsA)
+  var sB = prefix(pkSeed, adrsB)
+  sA.xorLanes(6, skSeed)
+  sB.xorLanes(6, skSeed)
+  permute_x2(sA, sB, N + AdrsLen + LeanSphincsSecretKeySize, dA, dB)
+
+func node_x2(pkSeed: Digest, adrsA, adrsB: Adrs, leftA, rightA, leftB, rightB: Digest, dA, dB: var Digest) {.inline.} =
+  ## `th` of two tree nodes' children
+  var sA = prefix(pkSeed, adrsA)
+  var sB = prefix(pkSeed, adrsB)
+  sA.xorLanes(6, leftA)
+  sA.xorLanes(8, rightA)
+  sB.xorLanes(6, leftB)
+  sB.xorLanes(8, rightB)
+  permute_x2(sA, sB, N + AdrsLen + 2*N, dA, dB)
+
+func keccakTruncated_x2(a, b: openArray[byte], dA, dB: var Digest) =
+  ## Trunc_n(Keccak-256(a)) and Trunc_n(Keccak-256(b)), absorbed together:
+  ## `a` and `b` have the same length, a multiple of 8 bytes.
+  var sA, sB: array[25, uint64]
+  var at = 0
+  while a.len - at >= Rate:
+    sA.xorLanes(0, a.toOpenArray(at, at + Rate - 1))
+    sB.xorLanes(0, b.toOpenArray(at, at + Rate - 1))
+    keccak_f1600_x2(sA, sB)
+    at += Rate
+  sA.xorLanes(0, a.toOpenArray(at, a.len - 1))
+  sB.xorLanes(0, b.toOpenArray(at, b.len - 1))
+  sA.pad(a.len - at)
+  sB.pad(b.len - at)
+  keccak_f1600_x2(sA, sB)
+  dA = sA.squeezeTruncated()
+  dB = sB.squeezeTruncated()
 
 func expand(sk: LeanSphincsSecretKey): ExpandedKey =
   ## `slh_keygen_internal`'s derivation of PK.seed and SK.prf from SK.seed
@@ -412,13 +485,25 @@ func encoder(pkSeed: Digest, key: OtsKey, message: Digest): array[25, uint64] =
   result.xorLanes(2, key.adrs(WotsEnc).raw)
   result.xorLanes(6, message)
 
+func counterLane(c: uint32): uint64 {.inline.} =
+  ## BE_32(c) as the low 4 bytes of a lane
+  let be = toBytes(c, bigEndian)
+  uint64(be[0]) or (uint64(be[1]) shl 8) or (uint64(be[2]) shl 16) or (uint64(be[3]) shl 24)
+
 func encode(encoder: array[25, uint64], c: uint32): Digest =
   ## Trunc_n(Keccak-256(PK.seed | ADRS_enc(K) | M | BE_32(c))): the counter is bytes 64..68, lane 8
   var s = encoder
-  let be = toBytes(c, bigEndian)
-  s[8] = s[8] xor (uint64(be[0]) or (uint64(be[1]) shl 8) or (uint64(be[2]) shl 16) or (uint64(be[3]) shl 24))
+  s[8] = s[8] xor counterLane(c)
   s.padAndPermute(N + AdrsLen + N + CounterLen)
   s.squeezeTruncated()
+
+func encode_x2(encoder: array[25, uint64], cA, cB: uint32, dA, dB: var Digest) {.inline.} =
+  ## `encode` of two counters
+  var sA = encoder
+  var sB = encoder
+  sA[8] = sA[8] xor counterLane(cA)
+  sB[8] = sB[8] xor counterLane(cB)
+  permute_x2(sA, sB, N + AdrsLen + N + CounterLen, dA, dB)
 
 func chunkSum(d: Digest): int =
   ## The sum of the digest's `w`-bit chunks
@@ -433,16 +518,29 @@ func wotsSearch(encoder: array[25, uint64], first, last: uint32,
                 counter: var uint32, codeword: var Digest): bool =
   ## The least admissible counter in `first .. last`, and its codeword,
   ## or false if there is none.
+  ## Counters are tried two at a time, the lesser checked first.
   var c = first
   while true:
-    let d = encode(encoder, c)
-    if d.chunkSum() == TargetSum:
-      counter = c
-      codeword = d
-      return true
     if c == last:
+      let d = encode(encoder, c)
+      if d.chunkSum() == TargetSum:
+        counter = c
+        codeword = d
+        return true
       return false
-    c += 1
+    var dA {.noInit.}, dB {.noInit.}: Digest
+    encode_x2(encoder, c, c+1, dA, dB)
+    if dA.chunkSum() == TargetSum:
+      counter = c
+      codeword = dA
+      return true
+    if dB.chunkSum() == TargetSum:
+      counter = c+1
+      codeword = dB
+      return true
+    if c+1 == last:
+      return false
+    c += 2
 
 func wotsChains(dst: var openArray[byte], sk: ExpandedKey, key: OtsKey, counter: uint32, codeword: Digest) =
   ## Writes the counter and the 64 chain values that the codeword opens into `dst`
@@ -473,20 +571,84 @@ func wotsLeaf(leaf: var Digest, pkSeed: Digest, key: OtsKey, message: Digest,
   if codeword.chunkSum() != TargetSum:
     return false
   var ends {.noInit.}: array[V*N, byte]
+
+  # The chains left to finish, 64 steps in all, go to two queues of about as many steps,
+  # walked together: a step of each queue's current chain per `f_x2`.
+  var queue {.noInit.}: array[2, array[V, int]]
+  var queued, steps: array[2, int]
   for i in 0 ..< V:
-    let start = codeword.chunk(i)
-    ends.writeDigest(i*N, chain(pkSeed, key, i, start, ChainLen - 1 - start, chainValues.readDigest(i*N)))
+    if codeword.chunk(i) == ChainLen - 1:
+      ends.writeDigest(i*N, chainValues.readDigest(i*N))
+    else:
+      let q = if steps[0] <= steps[1]: 0 else: 1
+      queue[q][queued[q]] = i
+      queued[q] += 1
+      steps[q] += ChainLen - 1 - codeword.chunk(i)
+
+  var taken: array[2, int]             # the chains each queue has started
+  var current, pos: array[2, int]      # each queue's chain, -1 once done, and its position
+  var value {.noInit.}: array[2, Digest]
+
+  template take(q: int) =
+    if taken[q] < queued[q]:
+      current[q] = queue[q][taken[q]]
+      pos[q] = codeword.chunk(current[q])
+      value[q] = chainValues.readDigest(current[q]*N)
+      taken[q] += 1
+    else:
+      current[q] = -1
+
+  template advance(q: int) =
+    # A step's hash address is the position it leaves
+    pos[q] += 1
+    if pos[q] == ChainLen - 1:
+      ends.writeDigest(current[q]*N, value[q])
+      take(q)
+
+  let hashAdrs = key.adrs(WotsHash)
+  take(0)
+  take(1)
+  while current[0] >= 0 and current[1] >= 0:
+    f_x2(pkSeed, hashAdrs.withChain(uint32 current[0]).withHash(uint32 pos[0]),
+                 hashAdrs.withChain(uint32 current[1]).withHash(uint32 pos[1]),
+                 value[0], value[1], value[0], value[1])
+    advance(0)
+    advance(1)
+  for q in 0 ..< 2:
+    while current[q] >= 0:
+      value[q] = th(pkSeed, hashAdrs.withChain(uint32 current[q]).withHash(uint32 pos[q]), value[q])
+      advance(q)
+
   leaf = th(pkSeed, key.adrs(WotsPk), ends)
   return true
 
-func wotsPublicLeaf(sk: ExpandedKey, key: OtsKey): Digest =
-  ## The Merkle leaf of a one-time key, its public key: T_v over its chain ends
-  var ends {.noInit.}: array[V*N, byte]
-  let prfAdrs = key.adrs(WotsPrf)
+func wotsPublicLeaves(leafA, leafB: var Digest, sk: ExpandedKey, keyA, keyB: OtsKey) =
+  ## The Merkle leaves of two one-time keys, their public keys:
+  ## T_v over each key's chain ends, the ends of its chains from their secrets.
+  ## The 264 hashes of each are hashed two at a time.
+  const Prefix = N + AdrsLen
+  var inputA {.noInit.}, inputB {.noInit.}: array[Prefix + V*N, byte]  # PK.seed | ADRS | chain ends
+  let prfA = keyA.adrs(WotsPrf)
+  let prfB = keyB.adrs(WotsPrf)
+  let hashA = keyA.adrs(WotsHash)
+  let hashB = keyB.adrs(WotsHash)
   for i in 0 ..< V:
-    let secret = th(sk.pkSeed, prfAdrs.withChain(uint32 i), sk.skSeed)
-    ends.writeDigest(i*N, chain(sk.pkSeed, key, i, 0, ChainLen - 1, secret))
-  th(sk.pkSeed, key.adrs(WotsPk), ends)
+    var a {.noInit.}, b {.noInit.}: Digest
+    prf_x2(sk.pkSeed, prfA.withChain(uint32 i), prfB.withChain(uint32 i), sk.skSeed, a, b)
+    let chainA = hashA.withChain(uint32 i)
+    let chainB = hashB.withChain(uint32 i)
+    for pos in 0 ..< ChainLen - 1:
+      f_x2(sk.pkSeed, chainA.withHash(uint32 pos), chainB.withHash(uint32 pos), a, b, a, b)
+    inputA.writeDigest(Prefix + i*N, a)
+    inputB.writeDigest(Prefix + i*N, b)
+  inputA.writeDigest(0, sk.pkSeed)
+  inputB.writeDigest(0, sk.pkSeed)
+  let pkA = keyA.adrs(WotsPk)
+  let pkB = keyB.adrs(WotsPk)
+  for i in 0 ..< AdrsLen:
+    inputA[N + i] = pkA.raw[i]
+    inputB[N + i] = pkB.raw[i]
+  keccakTruncated_x2(inputA, inputB, leafA, leafB)
 
 # The hypertree
 # ------------------------------------------------------------
@@ -497,19 +659,35 @@ func treeNode(pkSeed: Digest, key: OtsKey, z, j: int, left, right: Digest): Dige
   th(pkSeed, adrs, left, right)
 
 func treeLevels(nodes: var TreeNodes, pkSeed: Digest, key: OtsKey) =
-  ## The levels above the leaves of the tree holding `key`, its root last
+  ## The levels above the leaves of the tree holding `key`, its root last.
+  ## The nodes of a level are hashed two at a time.
   let height = LayerHeights[key.layer]
+  let base = key.treeAdrs().withType(Tree)
   for z in 1 .. height:
     let below = levelStart(height, z-1)
     let here = levelStart(height, z)
-    for j in 0 ..< (1 shl (height - z)):
-      nodes[here + j] = treeNode(pkSeed, key, z, j, nodes[below + 2*j], nodes[below + 2*j + 1])
+    let level = base.withTreeHeight(uint32 z)
+    if z == height:
+      nodes[here] = th(pkSeed, level.withTreeIndex(0), nodes[below], nodes[below + 1])
+    else:
+      for j in countup(0, (1 shl (height - z)) - 1, 2):
+        node_x2(pkSeed, level.withTreeIndex(uint32 j), level.withTreeIndex(uint32(j+1)),
+                nodes[below + 2*j], nodes[below + 2*j + 1],
+                nodes[below + 2*j + 2], nodes[below + 2*j + 3],
+                nodes[here + j], nodes[here + j + 1])
+
+func treeLeaves(nodes: var TreeNodes, sk: ExpandedKey, key: OtsKey, first, last: int) =
+  ## Leaves `first ..< last` of the tree holding `key`, one-time public keys, two at a time.
+  ## `first` and `last` are even.
+  for leaf in countup(first, last - 1, 2):
+    wotsPublicLeaves(nodes[leaf], nodes[leaf + 1], sk,
+                     OtsKey(layer: key.layer, tree: key.tree, leaf: uint32 leaf),
+                     OtsKey(layer: key.layer, tree: key.tree, leaf: uint32(leaf + 1)))
 
 func buildTree(nodes: var TreeNodes, sk: ExpandedKey, key: OtsKey) =
   ## Every level of the tree holding `key`, its leaves first and its root last.
   ## The leaves, one-time public keys, are 99.6% of the hashes.
-  for leaf in 0 ..< (1 shl LayerHeights[key.layer]):
-    nodes[leaf] = wotsPublicLeaf(sk, OtsKey(layer: key.layer, tree: key.tree, leaf: uint32 leaf))
+  nodes.treeLeaves(sk, key, 0, 1 shl LayerHeights[key.layer])
   nodes.treeLevels(sk.pkSeed, key)
 
 func treeFold(pkSeed: Digest, key: OtsKey, leaf: Digest, path: openArray[byte]): Digest =
@@ -547,20 +725,38 @@ func forsSecret(sk: ExpandedKey, idx: uint64, c, leaf: int): Digest {.inline.} =
   ## `fors_skGen`: the secret of leaf `leaf` of tree `c`
   th(sk.pkSeed, forsAdrs(idx, ForsPrf).withTreeIndex(uint32((c shl ForsHeight) + leaf)), sk.skSeed)
 
-func forsLeaf(sk: ExpandedKey, idx: uint64, c, leaf: int): Digest {.inline.} =
-  ## Leaf `leaf` of tree `c`: F of its secret
-  th(sk.pkSeed, forsNodeAdrs(forsAdrs(idx, ForsTree), c, 0, leaf), forsSecret(sk, idx, c, leaf))
+func forsLeaves(nodes: var TreeNodes, sk: ExpandedKey, idx: uint64, c: int, first, last: int) =
+  ## Leaves `first ..< last` of tree `c`, each F of its secret (`forsSecret`).
+  ## Hashed two at a time: `first` and `last` are even.
+  let prfBase = forsAdrs(idx, ForsPrf)
+  let treeBase = forsAdrs(idx, ForsTree)
+  for leaf in countup(first, last - 1, 2):
+    var a {.noInit.}, b {.noInit.}: Digest
+    prf_x2(sk.pkSeed, prfBase.withTreeIndex(uint32((c shl ForsHeight) + leaf)),
+                      prfBase.withTreeIndex(uint32((c shl ForsHeight) + leaf + 1)), sk.skSeed, a, b)
+    f_x2(sk.pkSeed, forsNodeAdrs(treeBase, c, 0, leaf), forsNodeAdrs(treeBase, c, 0, leaf + 1),
+         a, b, nodes[leaf], nodes[leaf + 1])
 
 func forsLevels(nodes: var TreeNodes, pkSeed: Digest, idx: uint64, c: int,
                 firstLevel = 1, lastLevel = ForsHeight,
                 firstLeaf = 0, numLeaves = 1 shl ForsHeight) =
   ## Levels `firstLevel .. lastLevel` of tree `c`, above leaves `firstLeaf ..< firstLeaf + numLeaves`.
   ## By default, every level above the leaves, the root last.
+  ## The nodes of a level are hashed two at a time.
   let treeBase = forsAdrs(idx, ForsTree)
   for z in firstLevel .. lastLevel:
     let below = levelStart(ForsHeight, z-1)
     let here = levelStart(ForsHeight, z)
-    for j in (firstLeaf shr z) ..< ((firstLeaf + numLeaves) shr z):
+    let first = firstLeaf shr z
+    let last = (firstLeaf + numLeaves) shr z
+    var j = first
+    while j + 1 < last:
+      node_x2(pkSeed, forsNodeAdrs(treeBase, c, z, j), forsNodeAdrs(treeBase, c, z, j + 1),
+              nodes[below + 2*j], nodes[below + 2*j + 1],
+              nodes[below + 2*j + 2], nodes[below + 2*j + 3],
+              nodes[here + j], nodes[here + j + 1])
+      j += 2
+    if j < last:
       nodes[here + j] = th(pkSeed, forsNodeAdrs(treeBase, c, z, j), nodes[below + 2*j], nodes[below + 2*j + 1])
 
 func forsOpen(opening: var openArray[byte], nodes: TreeNodes, sk: ExpandedKey, idx: uint64, c, s: int) =
@@ -573,8 +769,7 @@ func forsTree(nodes: var TreeNodes, opening: var openArray[byte],
   ## Builds tree `c` of FORS instance `idx` in `nodes`,
   ## writes the opening of its leaf `s` (the secret, then the path) into `opening`,
   ## and returns the tree's root.
-  for leaf in 0 ..< (1 shl ForsHeight):
-    nodes[leaf] = forsLeaf(sk, idx, c, leaf)
+  nodes.forsLeaves(sk, idx, c, 0, 1 shl ForsHeight)
   nodes.forsLevels(sk.pkSeed, idx, c)
   opening.forsOpen(nodes, sk, idx, c, s)
   nodes.root(ForsHeight)
@@ -594,22 +789,30 @@ func forsSign(dst: var openArray[byte], sk: ExpandedKey, idx: uint64, leaves: ar
   forsKey(sk.pkSeed, idx, roots)
 
 func forsRecover(pkSeed: Digest, idx: uint64, leaves: array[ForsTrees, int], openings: openArray[byte]): Digest =
-  ## The FORS public key that the openings reach at `leaves`
+  ## The FORS public key that the openings reach at `leaves`.
+  ## The trees are recovered two at a time.
+  static: doAssert ForsTrees mod 2 == 0
   var roots {.noInit.}: array[ForsTrees*N, byte]
   let treeBase = forsAdrs(idx, ForsTree)
 
-  for c in 0 ..< ForsTrees:
-    let s = leaves[c]
-    let opening = c*ForsOpeningSize
-    var node = th(pkSeed, forsNodeAdrs(treeBase, c, 0, s), openings.toOpenArray(opening, opening + N - 1))
+  for c in countup(0, ForsTrees - 1, 2):
+    let d = c + 1
+    let sC = leaves[c]
+    let sD = leaves[d]
+    let openingC = c*ForsOpeningSize
+    let openingD = d*ForsOpeningSize
+    var nodeC {.noInit.}, nodeD {.noInit.}: Digest
+    f_x2(pkSeed, forsNodeAdrs(treeBase, c, 0, sC), forsNodeAdrs(treeBase, d, 0, sD),
+         openings.readDigest(openingC), openings.readDigest(openingD), nodeC, nodeD)
     for z in 0 ..< ForsHeight:
-      let sibling = openings.readDigest(opening + N + z*N)
-      let adrs = forsNodeAdrs(treeBase, c, z+1, (s shr z) shr 1)
-      let next =
-        if ((s shr z) and 1) == 0: th(pkSeed, adrs, node, sibling)
-        else: th(pkSeed, adrs, sibling, node)
-      node = next
-    roots.writeDigest(c*N, node)
+      let siblingC = openings.readDigest(openingC + N + z*N)
+      let siblingD = openings.readDigest(openingD + N + z*N)
+      let (leftC, rightC) = if ((sC shr z) and 1) == 0: (nodeC, siblingC) else: (siblingC, nodeC)
+      let (leftD, rightD) = if ((sD shr z) and 1) == 0: (nodeD, siblingD) else: (siblingD, nodeD)
+      node_x2(pkSeed, forsNodeAdrs(treeBase, c, z+1, (sC shr z) shr 1), forsNodeAdrs(treeBase, d, z+1, (sD shr z) shr 1),
+              leftC, rightC, leftD, rightD, nodeC, nodeD)
+    roots.writeDigest(c*N, nodeC)
+    roots.writeDigest(d*N, nodeD)
 
   forsKey(pkSeed, idx, roots)
 
